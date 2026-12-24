@@ -1,0 +1,14 @@
+ezdxf==1.4.5
+fonttools==4.69.1
+imageio==2.39.0
+lazy-loader==0.6
+networkx==3.7
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+packaging==26.4
+pillow==13.0.0
+pyparsing==3.3.4
+scikit-image==0.26.0
+scipy==1.18.1
+tifffile==2026.12.12
+typing-extensions==4.16.0

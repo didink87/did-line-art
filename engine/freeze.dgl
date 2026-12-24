@@ -1,0 +1,11 @@
+var {
+    prompt = ""
+    text_path = ""
+    target = ""
+}
+
+fn main() {
+    text = load_text_encoder(text_path, family = "flux2_klein")
+    condition = encode_prompt(text, prompt, width = 512, height = 512)
+    return tensor::save(target, condition.crossattn)
+}

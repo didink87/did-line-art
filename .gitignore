@@ -1,0 +1,9 @@
+bin/
+obj/
+/dist/
+/DID Line Art.exe
+/engine/.venv/
+/engine/python/
+/engine/models/
+/engine/styles/*.npy
+__pycache__/
