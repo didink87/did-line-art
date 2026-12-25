@@ -9,7 +9,9 @@ $zip = "$dist\DID-Line-Art-$Version.zip"
 if (@(Get-ChildItem "$root\engine\styles\*.npy").Count -ne 3) {
     throw 'engine\styles needs simple.npy, detail.npy and faces.npy. Copy them from a release ZIP or run engine\freeze_styles.py.'
 }
-foreach ($old in "$dist\stage", "$dist\publish", $zip) { if (Test-Path $old) { Remove-Item $old -Recurse -Force } }
+# Leftovers from a self-contained build make the next normal build crash at startup, and the other way round.
+$build = "$root\src\bin", "$root\src\obj"
+foreach ($old in @("$dist\stage", "$dist\publish", $zip) + $build) { if (Test-Path $old) { Remove-Item $old -Recurse -Force } }
 New-Item -ItemType Directory -Force "$setup\app\engine\styles" | Out-Null
 
 # Self-contained, so users do not have to install .NET.
@@ -23,5 +25,5 @@ Copy-Item "$root\engine\styles\*" "$setup\app\engine\styles"
 Copy-Item "$root\installer\setup\*", "$root\LICENSE", "$root\THIRD-PARTY-NOTICES.md" $setup
 Copy-Item "$root\installer\Install.cmd" "$dist\stage"
 Compress-Archive "$dist\stage\*" $zip
-Remove-Item "$dist\stage", "$dist\publish" -Recurse -Force
+Remove-Item (@("$dist\stage", "$dist\publish") + $build) -Recurse -Force
 '{0}  {1:0.0} MB  sha256 {2}' -f (Split-Path $zip -Leaf), ((Get-Item $zip).Length / 1MB), (Get-FileHash $zip).Hash.ToLower()
