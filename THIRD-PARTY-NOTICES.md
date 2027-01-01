@@ -7,6 +7,7 @@ The MIT license in this repository covers the DID Line Art source code. The part
 | Part | License |
 | --- | --- |
 | [.NET 8 runtime and WPF](https://github.com/dotnet/wpf), inside `DID Line Art.exe` | MIT, with some Windows components under the [.NET Library License](https://dotnet.microsoft.com/dotnet_library_license.htm) |
+| `engine/text_detection.onnx`, the [PP-OCRv3 text detector](https://huggingface.co/opencv/text_detection_ppocr) by PaddleOCR, converted by OpenCV | Apache-2.0 |
 | `engine/styles/*.npy`, prompt embeddings computed with [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) | Apache-2.0 |
 
 ## Downloaded by the installer from the original publishers

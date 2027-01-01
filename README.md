@@ -16,7 +16,7 @@ I have only tested it on one laptop: Windows 11 with an RTX 4060 (8 GB). There, 
 
 ## Install
 
-1. Download `DID-Line-Art-1.0.0.zip` from the [latest release](https://github.com/didink87/did-line-art/releases/latest).
+1. Download `DID-Line-Art-1.1.0.zip` from the [latest release](https://github.com/didink87/did-line-art/releases/latest).
 2. Right-click it and choose Extract All.
 3. Open the extracted folder, double-click `Install.cmd` and press Enter to accept the suggested folder.
 
@@ -42,9 +42,25 @@ Pick a style, then drop photos or a folder onto the window, or use the two butto
 
 The background has to be transparent before you start. If it is not, remove it first with a background remover. People, animals, plants and furniture all work. Simple and Detail leave human faces blank.
 
-In the SVG the lines are grouped as `outline`, `inner-lines` and `folds`. The DXF has the layers `OUTLINE`, `INNER_LINES` and `FOLDS`.
+The AI redraws letters as shapes that only look like text, so the app handles text on its own. With Keep text off, which is the default, text is left out of the drawing. With it on, the letters are traced from the photo. Very small print, such as newspaper columns, is not recognized as text and can remain as short lines.
 
-Simple and Detail are redrawn by an AI model, so small details can differ from the photo. If the redraw does not follow the shape of the subject, the app tries again up to two times and then reports the photo as failed.
+In the SVG the lines are grouped as `outline`, `inner-lines`, `folds` and `text`. The DXF has the layers `OUTLINE`, `INNER_LINES`, `FOLDS` and `TEXT`.
+
+### Edit the lines
+
+Click Edit lines under a finished drawing, or Edit in the list of a batch. To change an older drawing, drop its SVG onto the window.
+
+- Select: click a line, or drag a box around whole lines. Shift adds to the selection.
+- Brush: paint over lines to select only the parts you touch. You can change the brush size, and Alt unselects.
+- Leave the outline alone keeps the outer contour out of the selection.
+- Delete removes the selected lines. Ctrl+Z undoes it.
+- Two sliders set the thickness of the outline and of the detail lines.
+
+The wheel zooms and the right mouse button pans. Save writes the SVG and the DXF again over the old ones.
+
+Simple and Detail are redrawn by an AI model, so small details can differ from the photo. If the redraw does not follow the shape of the subject, the app tries again up to two times, then saves the closest result and asks you to check it.
+
+Background removers often leave holes or half transparent patches inside the subject, especially on pale surfaces. Simple and Detail repair these. Outline uses the transparency as it is.
 
 ## Install by hand
 
@@ -77,7 +93,7 @@ You can pass several files or a folder. `--vram 1.5` lowers the video memory bud
 You need the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0). Copy the three `.npy` files from `setup\app\engine\styles` in the release ZIP to `engine\styles`, because the repository leaves them out to stay small. Then run:
 
 ```
-powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Version 1.0.0
+powershell -ExecutionPolicy Bypass -File tools\package.ps1 -Version 1.1.0
 ```
 
 The finished ZIP is in `dist`. The app itself (C#, WPF) is in `src` and the engine (Python) is in `engine`.

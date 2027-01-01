@@ -20,7 +20,7 @@ dotnet publish "$root\src\LineArt.csproj" -c Release -nologo -v q --self-contain
 if ($LASTEXITCODE) { throw 'dotnet publish failed.' }
 
 Copy-Item "$dist\publish\DID Line Art.exe" "$setup\app"
-Copy-Item "$root\engine\*.py", "$root\engine\*.dgl", "$root\engine\requirements.txt" "$setup\app\engine"
+Copy-Item "$root\engine\*.py", "$root\engine\*.dgl", "$root\engine\*.onnx", "$root\engine\requirements.txt" "$setup\app\engine"
 Copy-Item "$root\engine\styles\*" "$setup\app\engine\styles"
 Copy-Item "$root\installer\setup\*", "$root\LICENSE", "$root\THIRD-PARTY-NOTICES.md" $setup
 Copy-Item "$root\installer\Install.cmd" "$dist\stage"

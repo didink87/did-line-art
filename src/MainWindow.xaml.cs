@@ -11,7 +11,7 @@ namespace LineArt;
 
 public partial class MainWindow : Window
 {
-    const string Hint = "PNG or WebP with a transparent background.\nSeveral files at once, or a whole folder.";
+    const string Hint = "PNG or WebP with a transparent background.\nSeveral files at once, or a whole folder.\nDrop a finished SVG to edit its lines.";
 
     static readonly Dictionary<string, string> StyleNotes = new()
     {
@@ -32,12 +32,17 @@ public partial class MainWindow : Window
         EmptyNote.Text = Hint;
         var choices = StyleChoices.Children.Cast<RadioButton>();
         (choices.FirstOrDefault(c => (string)c.Tag == settings.Style) ?? StyleDetail).IsChecked = true;
+        KeepText.IsChecked = settings.Text;
         ShowOutput();
     }
 
     public void Add(IEnumerable<string> paths)
     {
         var photos = new List<string>();
+        var drawings = paths.Where(p => Path.GetExtension(p).Equals(".svg", StringComparison.OrdinalIgnoreCase)).ToList();
+        foreach (var svg in drawings) Edit(svg);
+        paths = paths.Except(drawings).ToList();
+        if (drawings.Count > 0 && !paths.Any()) return;
         try
         {
             foreach (var p in paths)
@@ -70,7 +75,7 @@ public partial class MainWindow : Window
         {
             var photo = new Photo(++lastId, p);
             queue.Add(photo);
-            engine!.Send(photo, settings.Style, settings.Output);
+            engine!.Send(photo, settings.Style, settings.Text, settings.Output);
         }
         if (queue.Count == 1) ShowPhoto(queue[0]);
         Refresh();
@@ -92,7 +97,7 @@ public partial class MainWindow : Window
     void Receive(Report r)
     {
         var photo = queue.First(p => p.Id == r.Id);
-        if (r.Svg is not null) photo.Complete(r.Svg, r.Lines ?? 0);
+        if (r.Svg is not null) photo.Complete(r.Svg, r.Lines ?? 0, r.Match);
         else if (r.Error is not null) photo.Fail(r.Error);
         else photo.Advance(r.Percent ?? 0, r.Stage ?? "");
 
@@ -139,8 +144,10 @@ public partial class MainWindow : Window
         CancelButton.Visibility = Shown(running);
         PickButtons.Visibility = Shown(!running);
         ResultsButton.Visibility = Shown(done > 0);
+        EditButton.Visibility = Shown(!batch && done > 0);
         FilesButton.Style = (Style)FindResource(done > 0 ? "PlainButton" : "MainButton");
         StyleChoices.IsEnabled = !running;
+        KeepText.IsEnabled = !running && settings.Style != "outline";
     }
 
     /// <summary>Start screen with a message. Ignored while the queue runs, so progress stays visible.</summary>
@@ -193,7 +200,7 @@ public partial class MainWindow : Window
 
     void OnChooseFiles(object sender, RoutedEventArgs e)
     {
-        var d = new OpenFileDialog { Title = "Choose photos", Filter = "Transparent photos (PNG, WebP)|*.png;*.webp", Multiselect = true };
+        var d = new OpenFileDialog { Title = "Choose photos, or a drawing to edit", Filter = "Transparent photos and finished drawings|*.png;*.webp;*.svg", Multiselect = true };
         if (d.ShowDialog(this) == true) Add(d.FileNames);
     }
 
@@ -215,7 +222,40 @@ public partial class MainWindow : Window
         settings.Style = (string)((RadioButton)sender).Tag;
         settings.Save();
         StyleNote.Text = StyleNotes[settings.Style];
+        KeepText.IsEnabled = settings.Style != "outline";
     }
+
+    void OnKeepText(object sender, RoutedEventArgs e)
+    {
+        settings.Text = KeepText.IsChecked == true;
+        settings.Save();
+    }
+
+    void Edit(string svg)
+    {
+        if (Application.Current.Windows.OfType<EditorWindow>().FirstOrDefault(w => w.Shows(svg)) is { } open)
+        {
+            open.Activate();
+            return;
+        }
+        try
+        {
+            var editor = new EditorWindow(svg);
+            editor.Saved += () =>
+            {
+                if (queue.Count == 1 && queue[0].Svg == svg) Picture.Source = Preview.FromSvg(svg);
+            };
+            editor.Show();
+        }
+        catch (Exception e) when (e is FormatException or IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            MessageBox.Show(this, e.Message, "This drawing cannot be edited");
+        }
+    }
+
+    void OnEditSingle(object sender, RoutedEventArgs e) => Edit(queue[0].Svg!);
+
+    void OnEditResult(object sender, RoutedEventArgs e) => Edit(((Photo)((Button)sender).DataContext).Svg!);
 
     void OnChangeOutput(object sender, RoutedEventArgs e)
     {

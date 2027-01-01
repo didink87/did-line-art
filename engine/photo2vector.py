@@ -1,6 +1,6 @@
 """Photo without a background (transparent PNG/WebP) -> vector line art as SVG + DXF.
 
-python photo2vector.py photo.png|folder ... [-o folder] [--style outline|simple|detail|faces] [--vram 2]
+python photo2vector.py photo.png|folder ... [-o folder] [--style outline|simple|detail|faces] [--text] [--vram 2]
 """
 import argparse
 import re
@@ -13,11 +13,13 @@ from pathlib import Path
 import cv2
 import ezdxf
 import numpy as np
-from scipy.ndimage import maximum
+from scipy.ndimage import maximum, mean
 from scipy.spatial import cKDTree
 from skimage.filters import apply_hysteresis_threshold
 from skimage.morphology import remove_small_objects, skeletonize
 from skimage.segmentation import watershed
+
+from edit_dxf import add_spline
 
 ROOT = Path(__file__).parent
 MODELS = ROOT / "models"
@@ -28,7 +30,7 @@ AI_STYLES = {
     "detail": (1536, (3.8, 2.1, 2.1)),
     "faces": (1536, (3.8, 2.1, 2.1)),
 }
-MIN_MATCH = .85  # share of the photo's outline that must have a line in the FLUX image
+MIN_MATCH = .85  # share of the photo's outline that must have a line in the FLUX image, else another seed is tried
 OUTLINE_WIDTHS = (6, 0, 0)
 GPU = threading.Lock()  # there is VRAM for one FLUX process only
 STOPPING = threading.Event()
@@ -314,8 +316,91 @@ def snap(p, tree, reach):
     return p
 
 
+def areas(labels, n, values, where=None):
+    """Mean of values per label; labels without a pixel in where get nan."""
+    with np.errstate(invalid="ignore"):
+        return mean(values, labels if where is None else np.where(where, labels, -1), range(n))
+
+
+def repair(ink, a):
+    """Subject mask from the photo's alpha, corrected with the drawing, and the area enclosed by ink.
+
+    Background removers often leave holes and half transparent patches inside the subject, and keep floor shadows.
+    """
+    def grow(m, k):
+        return cv2.dilate(m.astype(np.uint8), np.ones((k, k), np.uint8))
+
+    solid = a > .5
+    line = grow(ink > .25, 5)
+    free = line == 0
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(1 - line, connectivity=4)
+    lab[~free] = 0
+    outside = np.zeros(n, bool)
+    outside[np.r_[0, lab[0], lab[-1], lab[:, 0], lab[:, -1]]] = True
+    enclosed = ~outside[lab] & free
+
+    # A real gap has the subject behind its ink. Without it, the remover erased a pale surface.
+    thick = cv2.morphologyEx(solid.astype(np.uint8), cv2.MORPH_OPEN, np.ones((11, 11), np.uint8))
+    held = np.nan_to_num(areas(lab, n, grow(thick, 33), (grow(line, 3) > 0) & free), nan=1)
+    full = ~outside & ((areas(lab, n, a) > .25) | ((held < .6) & (stats[:, cv2.CC_STAT_AREA] > 400)))
+    _, near = cv2.distanceTransformWithLabels(line, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    cell = np.zeros(near.max() + 1, int)
+    cell[near[free]] = lab[free]
+    mask = np.where(enclosed, full[lab], solid | (~free & full[cell[near]]))
+
+    # Small parts in the open whose edge has no ink are shadows or leftovers of the background.
+    piece = (mask & free & ~enclosed).astype(np.uint8)
+    k, parts, stats, _ = cv2.connectedComponentsWithStats(piece, connectivity=4)
+    edge = (piece > 0) & (cv2.erode(piece, np.ones((3, 3), np.uint8)) == 0)
+    bare = np.nan_to_num(areas(parts, k, grow(~mask & free, 3), edge))
+    drop = (bare > .3) & (stats[:, cv2.CC_STAT_AREA] < .05 * mask.sum())
+    drop[0] = False
+    return mask & ~drop[parts], enclosed
+
+
+def find_text(bgr):
+    """Quads around lines of text, as corner points in reading order. FLUX redraws letters as nonsense, so they are handled apart."""
+    net = cv2.dnn.TextDetectionModel_DB(cv2.dnn.readNet(str(ROOT / "text_detection.onnx")))
+    net.setBinaryThreshold(.3).setPolygonThreshold(.6).setMaxCandidates(500).setUnclipRatio(1.6)
+    h, w = bgr.shape[:2]
+    net.setInputParams(scale=1 / 255 / .226, size=(-(-w // 32) * 32, -(-h // 32) * 32), mean=(123.675, 116.28, 103.53))
+    quads, scores = net.detect(bgr)
+    return [np.float32(q)[[1, 2, 3, 0]] for q, score in zip(quads, scores) if score > .9]
+
+
+def trace_text(bgr, quad):
+    """Letters of one line of text, traced from the photo: closed curves, a letter with its holes together."""
+    w = np.linalg.norm(quad[1] - quad[0])
+    h = np.linalg.norm(quad[3] - quad[0])
+    if h < 14:  # too small to stay readable
+        return []
+    k = 128 / h
+    W, H = round(w * k), 128
+    flat = cv2.getPerspectiveTransform(quad, np.float32([[0, 0], [W, 0], [W, H], [0, H]]))
+    lab = cv2.cvtColor(cv2.warpPerspective(bgr, flat, (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE), cv2.COLOR_BGR2LAB)
+    lab = cv2.GaussianBlur(lab, (0, 0), 1.5).reshape(-1, 3).astype(np.float32)
+    cv2.setRNGSeed(1)
+    _, group, _ = cv2.kmeans(lab, 2, None, (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, .5), 3, cv2.KMEANS_PP_CENTERS)
+    group = group.reshape(H, W)
+    paper = np.r_[group[:4].ravel(), group[-4:].ravel(), group[:, :4].ravel(), group[:, -4:].ravel()].mean() > .5
+    letters = (group != paper).astype(np.uint8)
+    n, parts, stats, _ = cv2.connectedComponentsWithStats(letters)
+    speck = stats[:, cv2.CC_STAT_AREA] < 90
+    rule = stats[:, cv2.CC_STAT_WIDTH] > 12 * stats[:, cv2.CC_STAT_HEIGHT]  # underline or border of a sign
+    letters[(speck | rule)[parts]] = 0
+    contours, tree = cv2.findContours(letters, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    back, glyphs = np.linalg.inv(flat), {}
+    for i, c in enumerate(contours):
+        if cv2.contourArea(c) < 40:
+            continue
+        p = cv2.perspectiveTransform(smooth(c[:, 0].astype(float), 2, True)[None], back)[0]
+        outer = tree[0][i][3]
+        glyphs.setdefault(i if outer < 0 else outer, []).append(fit_closed(p, .25))
+    return list(glyphs.values())
+
+
 def find_body(ink, alpha):
-    """The body edge follows the ink; the photo's alpha holds it where the ink has gaps."""
+    """The body edge follows the ink; the repaired alpha holds it where the ink has gaps."""
     def seeds(m):
         d = cv2.distanceTransform(m.astype(np.uint8), cv2.DIST_L2, 5)
         return d, d > .6 * cv2.dilate(d, np.ones((61, 61), np.uint8))
@@ -342,37 +427,46 @@ def valleys(ink):
     return (xx + yy) / 2 + np.sqrt(((xx - yy) / 2) ** 2 + xy ** 2) > .012
 
 
-def trace(ink, a, report=silent):
-    """FLUX line art -> outline, inner lines, folds, relative fold widths, share of the outline that has ink."""
+def trace(ink, a, report=silent, text=()):
+    """FLUX line art -> outline, inner lines, folds, relative fold widths, share of the outline that has ink.
+
+    Lines inside the text quads are left out.
+    """
     x = 2  # trace on a 2x canvas so fingers and ears do not fuse
     size = (a.shape[1] * x, a.shape[0] * x)
     ink = np.clip(cv2.resize(ink, size, interpolation=cv2.INTER_CUBIC), 0, 1)
-    alpha = cv2.resize(a.astype(np.float32), size, interpolation=cv2.INTER_CUBIC) > .5
     soft = cv2.GaussianBlur(ink, (0, 0), 1.5)
+    alpha, enclosed = repair(soft, cv2.resize(a.astype(np.float32), size, interpolation=cv2.INTER_CUBIC))
     report(.05, "Tracing lines")
     body = find_body(soft, alpha)
     report(.35, "Tracing lines")
     contours, _ = cv2.findContours(body, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
     contours = [k[:, 0].astype(float) for k in contours if cv2.contourArea(k) > 600]
     outline = [fit_closed(smooth(k, 2.5, True), 1.2) for k in contours]
+    if not contours:
+        raise RuntimeError("The drawing has no shape that can be traced")
     edge = np.vstack(contours)
     ex, ey = edge.astype(int).T
     match = (cv2.dilate(soft, np.ones((7, 7), np.uint8))[ey, ex] > .25).mean()
 
-    # The outline already covers edge ink. Ink outside the body counts only where it still touches the alpha (thin twigs).
+    # The outline already covers edge ink. Ink outside the body counts only on the alpha (thin twigs) or around an enclosed area.
     dist = cv2.distanceTransform(body, cv2.DIST_L2, 5) + cv2.distanceTransform(1 - body, cv2.DIST_L2, 5)
-    near = cv2.dilate(alpha.astype(np.uint8), np.ones((9, 9), np.uint8)) | body
+    near = cv2.dilate(alpha.astype(np.uint8), np.ones((9, 9), np.uint8)) | cv2.dilate(enclosed.astype(np.uint8), np.ones((15, 15), np.uint8)) | body
     soft[(dist < 9) | (near == 0)] = 0
     binary = apply_hysteresis_threshold(soft, .1, .25) & ~valleys(ink)
     binary = remove_small_objects(binary, max_size=30)
     weight = cv2.blur(ink, (17, 17)) * 17
     tree = cKDTree(edge)
+    lettering = np.zeros(soft.shape, np.uint8)
+    for q in text:
+        cv2.fillConvexPoly(lettering, np.int32(q * x), 1)
+    lettering = cv2.dilate(lettering, np.ones((13, 13), np.uint8))
     inner, folds, widths = [], [], []
     strokes = join([p for p in walk(skeletonize(binary)) if length(p) > 6], 9)
     for i, p in enumerate(strokes):
         if i % 50 == 0:
             report(.6 + .4 * i / len(strokes), "Tracing lines")
-        if length(p) < 14:
+        if length(p) < 14 or lettering[p[:, 1].astype(int), p[:, 0].astype(int)].mean() > .7:
             continue
         strength = np.median(weight[p[:, 1].astype(int), p[:, 0].astype(int)])
         if np.array_equal(p[0], p[-1]):
@@ -394,20 +488,26 @@ def stroke_widths(style, n):
     return max(inner, outer * min(1, (600 / max(n, 1)) ** .5)), inner, fold
 
 
-def vectorize(path, style="detail", vram=2.0, report=silent):
-    """Returns the arguments of write_svg after the file name."""
+def vectorize(path, style="detail", vram=2.0, report=silent, text=False):
+    """Returns the arguments of write_svg after the file name, and the match with the photo's outline."""
     bgr, a = load(path)
     if style == "outline":
         report(.3, "Tracing lines")
         contours, _ = cv2.findContours((cv2.GaussianBlur(a, (0, 0), 1.5) > .5).astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
         outline = [fit_closed(smooth(k[:, 0].astype(float), 2.5, True), 1.0) for k in contours if cv2.contourArea(k) > 150]
-        return outline, [], [], a.shape, OUTLINE_WIDTHS, []
+        return (outline, [], [], [], a.shape, OUTLINE_WIDTHS, []), 1
+    quads = find_text(bgr)
+    best, match = None, -1
     for seed in (1, 2, 3):
         ink = redraw(bgr, style, seed, vram, lambda f, t: report(.8 * f, t))
-        outline, inner, folds, widths, match = trace(ink, a, lambda f, t: report(.8 + .18 * f, t))
+        *lines, score = trace(ink, a, lambda f, t: report(.8 + .18 * f, t), quads)
+        if score > match:
+            best, match = lines, score
         if match > MIN_MATCH:
-            return outline, inner, folds, a.shape, stroke_widths(style, len(inner) + len(folds)), widths
-    raise RuntimeError(f"Three redraws did not follow the shape of the photo (match {match:.0%})")
+            break
+    outline, inner, folds, widths = best
+    letters = [g for q in quads for g in trace_text(bgr, q)] if text else []
+    return (outline, inner, folds, letters, a.shape, stroke_widths(style, len(inner) + len(folds)), widths), match
 
 
 def path_data(cs, closed=False):
@@ -425,7 +525,7 @@ def tapered(cs, w):
     return path_data(fit(p + n * h, .3) + fit((p - n * h)[::-1], .3), True)
 
 
-def write_svg(f, outline, inner, folds, shape, sizes, widths):
+def write_svg(f, outline, inner, folds, letters, shape, sizes, widths):
     h, w = shape
     b = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}">',
          f'<g id="outline"><path fill="#fff" fill-rule="evenodd" stroke="#000" stroke-width="{sizes[0]:g}" stroke-linejoin="round" d="{"".join(path_data(c, True) for c in outline)}"/></g>']
@@ -434,24 +534,22 @@ def write_svg(f, outline, inner, folds, shape, sizes, widths):
         b += [f'<path d="{path_data(c)}"/>' for c in inner] + ['</g>']
     if folds:
         b += ['<g id="folds" fill="#000">'] + [f'<path d="{tapered(c, sizes[2] * m)}"/>' for c, m in zip(folds, widths)] + ['</g>']
+    if letters:
+        b += ['<g id="text" fill="#000" fill-rule="evenodd">'] + [f'<path d="{"".join(path_data(c, True) for c in g)}"/>' for g in letters] + ['</g>']
     b += ['</svg>']
     f.write_text("\n".join(b), encoding="utf8")
 
 
-def write_dxf(f, outline, inner, folds, shape):
+def write_dxf(f, outline, inner, folds, letters, shape):
     doc = ezdxf.new("R2010")
     ms = doc.modelspace()
-    for name, group, lw in (("OUTLINE", outline, 50), ("INNER_LINES", inner, 25), ("FOLDS", folds, 13)):
+    text = [c for g in letters for c in g]
+    for name, group, lw in (("OUTLINE", outline, 50), ("INNER_LINES", inner, 25), ("FOLDS", folds, 13), ("TEXT", text, 13)):
         if not group:
             continue
         doc.layers.add(name, lineweight=lw)
         for cs in group:
-            ctrl = [cs[0][0]] + [q for c in cs for q in c[1:]]
-            n = len(cs)
-            s = ms.add_spline(dxfattribs={"layer": name})
-            s.dxf.degree = 3
-            s.control_points = [(x, shape[0] - y, 0) for x, y in ctrl]
-            s.knots = [0] * 4 + [i for i in range(1, n) for _ in range(3)] + [n] * 4
+            add_spline(ms, name, [cs[0][0]] + [q for c in cs for q in c[1:]], shape[0])
     doc.saveas(f)
 
 
@@ -463,15 +561,15 @@ def target_path(photo, output, style):
             return svg
 
 
-def process(photo, output=None, style="detail", vram=2.0, report=silent):
-    """One photo -> SVG + DXF. Returns the SVG path and the number of lines."""
+def process(photo, output=None, style="detail", vram=2.0, report=silent, text=False):
+    """One photo -> SVG + DXF. Returns the SVG path, the number of lines and the match with the photo (0..1)."""
     output = output or photo.parent / "vector"
     svg = target_path(photo, output, style)
-    result = vectorize(photo, style, vram, report)
+    result, match = vectorize(photo, style, vram, report, text)
     output.mkdir(parents=True, exist_ok=True)
     write_svg(svg, *result)
-    write_dxf(svg.with_suffix(".dxf"), *result[:4])
-    return svg, sum(map(len, result[:3]))
+    write_dxf(svg.with_suffix(".dxf"), *result[:5])
+    return svg, sum(map(len, result[:4])), match
 
 
 if __name__ == "__main__":
@@ -479,11 +577,12 @@ if __name__ == "__main__":
     ap.add_argument("photo", nargs="+", type=Path, help="file or folder")
     ap.add_argument("-o", "--output", type=Path, help="default: a 'vector' subfolder next to the photo")
     ap.add_argument("--style", choices=("outline", *AI_STYLES), default="detail")
+    ap.add_argument("--text", action="store_true", help="keep text, traced from the photo (not for outline)")
     ap.add_argument("--vram", type=float, default=2.0, help="VRAM budget in GB, at least 1")
     o = ap.parse_args()
     for photo in [f for p in o.photo for f in (sorted(q for q in p.iterdir() if q.suffix.lower() in (".png", ".webp")) if p.is_dir() else [p])]:
         try:
-            svg, n = process(photo, o.output, o.style, o.vram)
-            print(f"OK      {svg}: {n} lines")
+            svg, n, match = process(photo, o.output, o.style, o.vram, text=o.text)
+            print(f"{'OK     ' if match > MIN_MATCH else 'CHECK  '} {svg}: {n} lines, {match:.0%} match")
         except (ValueError, OSError, RuntimeError) as e:
             print(f"SKIPPED {photo.name}: {e}")

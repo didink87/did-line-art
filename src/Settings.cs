@@ -10,6 +10,9 @@ public sealed class Settings
 
     public string Style { get; set; } = "detail";
 
+    /// <summary>Keep text, traced from the photo.</summary>
+    public bool Text { get; set; }
+
     /// <summary>null means a "vector" subfolder next to the photo.</summary>
     public string? Output { get; set; }
 
